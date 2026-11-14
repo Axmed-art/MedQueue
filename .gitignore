@@ -3,3 +3,4 @@ __pycache__/
 medqueue.db
 medqueue.db-shm
 medqueue.db-wal
+MedQueue/landing.html
