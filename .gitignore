@@ -4,3 +4,5 @@ medqueue.db
 medqueue.db-shm
 medqueue.db-wal
 MedQueue/landing.html
+pitch/build_pitch_pdf.py
+pitch/MedQueue_pitch_ru.pdf
