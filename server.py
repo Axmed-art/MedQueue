@@ -899,6 +899,81 @@ class MedQueueHandler(BaseHTTPRequestHandler):
             ).fetchall()
         self.send_json(200, [dict(row) for row in rows])
 
+    def get_admin_appointments(self) -> None:
+        self.require_account("admin")
+        with connect_db() as connection:
+            rows = connection.execute(
+                """SELECT a.id,a.patient_name,a.phone,a.created_at,a.status,
+                          EXISTS(SELECT 1 FROM reviews r WHERE r.appointment_id=a.id) AS has_review,
+                          s.id AS slot_id,s.clinic_name,s.service,s.appointment_date,s.appointment_time,
+                          s.price,s.doctor_name,s.doctor_specialty,
+                          p.email AS patient_email,c.email AS clinic_email,c.phone AS clinic_phone
+                   FROM appointments a
+                   JOIN slots s ON s.id=a.slot_id
+                   LEFT JOIN accounts p ON p.id=a.patient_id AND p.role='patient'
+                   LEFT JOIN accounts c ON c.id=s.owner_user_id AND c.role='clinic'
+                   ORDER BY s.appointment_date DESC,s.appointment_time DESC,a.id DESC"""
+            ).fetchall()
+        appointments = []
+        for row in rows:
+            appointment = self.appointment_record(row)
+            appointment.update({
+                "patient_email": row["patient_email"],
+                "clinic_email": row["clinic_email"],
+                "clinic_phone": row["clinic_phone"],
+            })
+            appointments.append(appointment)
+        self.send_json(200, appointments)
+
+    def cancel_admin_appointment(self, appointment_id: int) -> None:
+        self.require_account("admin")
+        with connect_db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """SELECT a.id,a.patient_id,a.patient_name,a.phone,a.status,
+                          s.clinic_name,s.service,s.appointment_date,s.appointment_time,s.price,
+                          s.doctor_name,s.owner_user_id,p.email AS patient_email,
+                          c.email AS clinic_email,c.phone AS clinic_phone,c.clinic_address
+                   FROM appointments a
+                   JOIN slots s ON s.id=a.slot_id
+                   LEFT JOIN accounts p ON p.id=a.patient_id AND p.role='patient'
+                   LEFT JOIN accounts c ON c.id=s.owner_user_id AND c.role='clinic'
+                   WHERE a.id=?""",
+                (appointment_id,),
+            ).fetchone()
+            if row is None:
+                raise ApiError(404, "Запись не найдена")
+            appointment_at = datetime.combine(
+                date.fromisoformat(row["appointment_date"]),
+                datetime.strptime(row["appointment_time"], "%H:%M").time(),
+            )
+            if row["status"] not in {"pending", "confirmed"} or appointment_at <= datetime.now():
+                raise ApiError(409, "Можно отменить только будущую активную запись")
+            connection.execute(
+                "UPDATE appointments SET status='cancelled' WHERE id=?", (appointment_id,)
+            )
+
+        details = appointment_email_details(
+            row["id"], row["clinic_name"], row["service"], row["appointment_date"],
+            row["appointment_time"], row["doctor_name"], row["price"], row["clinic_address"] or "",
+        )
+        if row["patient_email"]:
+            send_email(
+                row["patient_email"],
+                "Запись отменена · MedQueue",
+                f"Здравствуйте, {row['patient_name']}!\n\nАдминистратор MedQueue отменил вашу запись. "
+                f"Если это неожиданно, свяжитесь с клиникой: {row['clinic_phone'] or 'контакты клиники на сайте'}.\n\n"
+                f"{details}",
+            )
+        if row["clinic_email"]:
+            send_email(
+                row["clinic_email"],
+                "Запись отменена администратором · MedQueue",
+                f"Здравствуйте! Администратор MedQueue отменил запись пациента.\n\n{details}\n\n"
+                f"Пациент: {row['patient_name']}\nТелефон: {row['phone']}",
+            )
+        self.send_json(200, {"cancelled": True, "appointment_id": appointment_id})
+
     def get_admin_clinics(self) -> None:
         with connect_db() as connection:
             rows = connection.execute(
@@ -1066,6 +1141,8 @@ class MedQueueHandler(BaseHTTPRequestHandler):
             elif path == "/api/admin/overview":
                 self.require_account("admin")
                 self.get_admin_overview()
+            elif path == "/api/admin/appointments":
+                self.get_admin_appointments()
             elif path == "/api/admin/users":
                 self.require_account("admin")
                 self.get_admin_users()
@@ -1132,11 +1209,14 @@ class MedQueueHandler(BaseHTTPRequestHandler):
         patient_appointment = re.fullmatch(r"/api/patient/appointments/(\d+)", path)
         clinic_appointment = re.fullmatch(r"/api/clinic/appointments/(\d+)", path)
         favorite = re.fullmatch(r"/api/patient/favorites/(.+)", path)
+        admin_appointment = re.fullmatch(r"/api/admin/appointments/(\d+)", path)
         admin_clinic = re.fullmatch(r"/api/admin/clinics/(\d+)", path)
         clinic_doctor = re.fullmatch(r"/api/clinic/doctors/(\d+)", path)
         try:
             if admin_clinic:
                 self.delete_admin_clinic(int(admin_clinic.group(1)))
+            elif admin_appointment:
+                self.cancel_admin_appointment(int(admin_appointment.group(1)))
             elif clinic_doctor:
                 self.delete_clinic_doctor(int(clinic_doctor.group(1)))
             elif match:
