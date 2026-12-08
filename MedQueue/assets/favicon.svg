@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f2f9ff"/>
+      <stop offset="1" stop-color="#dceeff"/>
+    </linearGradient>
+    <clipPath id="rounded"><rect x="3" y="3" width="122" height="122" rx="30"/></clipPath>
+    <clipPath id="logoCrop"><rect x="0" y="0" width="128" height="78" rx="20"/></clipPath>
+  </defs>
+  <rect x="3" y="3" width="122" height="122" rx="30" fill="url(#bg)"/>
+  <g clip-path="url(#rounded)">
+    <svg x="9" y="19" width="110" height="76" viewBox="0 0 845 540" preserveAspectRatio="xMidYMid slice" clip-path="url(#logoCrop)">
+      <image href="favicon.jpg" x="0" y="0" width="845" height="686" preserveAspectRatio="none"/>
+    </svg>
+  </g>
+  <rect x="3.75" y="3.75" width="120.5" height="120.5" rx="29" fill="none" stroke="#b8dcfa" stroke-width="1.5"/>
+</svg>
