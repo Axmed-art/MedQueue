@@ -4,7 +4,16 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Клиника — MedQueue</title>
+  <meta name="description" content="Информация о стоматологической клинике, услугах, врачах и свободном времени для записи в Алматы.">
+  <link rel="canonical" href="https://med-queue.app/clinics.html">
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="ru_KZ">
+  <meta property="og:site_name" content="MedQueue">
+  <meta property="og:title" content="Стоматологическая клиника — MedQueue">
+  <meta property="og:description" content="Посмотрите информацию о клинике и выберите время для записи.">
+  <meta property="og:url" content="https://med-queue.app/clinics.html">
   <link rel="stylesheet" href="assets/site.css">
+  <script src="assets/analytics.js"></script>
   <script src="https://cdn.tailwindcss.com"></script>
   <script>tailwind.config = { theme: { extend: { colors: { brand: '#2563EB' }, boxShadow: { soft: '0 10px 30px rgba(15, 23, 42, 0.07)' } } } }</script>
 
@@ -221,6 +230,16 @@
         const response = await fetch('/api/clinics');
         const clinics = await response.json();
         const clinic = clinics.find((item) => item.name.toLocaleLowerCase('ru') === clinicName.toLocaleLowerCase('ru'));
+        if (clinic) {
+          const description = `${clinic.name} в Алматы: адрес, контакты, услуги и свободное время для записи через MedQueue.`;
+          document.querySelector('meta[name="description"]').content = description;
+          document.querySelector('meta[property="og:title"]').content = `${clinic.name} — MedQueue`;
+          document.querySelector('meta[property="og:description"]').content = description;
+          const canonical = `https://med-queue.app/clinic.html?clinic_name=${encodeURIComponent(clinic.name)}`;
+          document.querySelector('link[rel="canonical"]').href = canonical;
+          document.querySelector('meta[property="og:url"]').content = canonical;
+          window.medqueueTrack('clinic_view', clinic.name);
+        }
         document.getElementById('selected-clinic-name').textContent = clinic?.name || clinicName;
         document.getElementById('selected-clinic-address').textContent = clinic?.address || '';
         if(clinic?.photos?.length){document.getElementById('clinic-cover-photo').src=clinic.photos[0];if(clinic.photos.length>1){const gallery=document.getElementById('clinic-photo-gallery');gallery.classList.remove('hidden');gallery.classList.add('flex');clinic.photos.forEach((url,index)=>{const image=document.createElement('img');image.src=url;image.alt=`Фотография клиники ${index+1}`;image.className='h-16 w-24 shrink-0 rounded-lg object-cover';image.onclick=()=>{document.getElementById('clinic-cover-photo').src=url};gallery.append(image)})}}

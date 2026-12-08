@@ -236,8 +236,17 @@ def initialize_database() -> None:
                 purpose TEXT NOT NULL CHECK (purpose IN ('verify_email','reset_password')),
                 expires_at TEXT NOT NULL
             );
+
+            -- Анонимные события для базовой статистики использования сайта.
+            CREATE TABLE IF NOT EXISTS analytics_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL CHECK (event_type IN ('clinic_view','booking_start','booking_complete')),
+                clinic_name TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
             """
         )
+        connection.execute("CREATE INDEX IF NOT EXISTS analytics_events_created_at ON analytics_events(created_at)")
         account_columns = {row["name"] for row in connection.execute("PRAGMA table_info(accounts)")}
         if "last_login_at" not in account_columns:
             connection.execute("ALTER TABLE accounts ADD COLUMN last_login_at TEXT")
@@ -881,6 +890,17 @@ class MedQueueHandler(BaseHTTPRequestHandler):
 
     def get_admin_overview(self) -> None:
         with connect_db() as connection:
+            analytics_30d = {
+                "clinic_views": connection.execute(
+                    "SELECT COUNT(*) FROM analytics_events WHERE event_type='clinic_view' AND created_at >= datetime('now','-30 days')"
+                ).fetchone()[0],
+                "booking_starts": connection.execute(
+                    "SELECT COUNT(*) FROM analytics_events WHERE event_type='booking_start' AND created_at >= datetime('now','-30 days')"
+                ).fetchone()[0],
+                "booking_completes": connection.execute(
+                    "SELECT COUNT(*) FROM analytics_events WHERE event_type='booking_complete' AND created_at >= datetime('now','-30 days')"
+                ).fetchone()[0],
+            }
             stats = {
                 "patients": connection.execute("SELECT COUNT(*) FROM accounts WHERE role='patient'").fetchone()[0],
                 "clinics": connection.execute("SELECT COUNT(*) FROM accounts WHERE role='clinic'").fetchone()[0],
@@ -889,8 +909,27 @@ class MedQueueHandler(BaseHTTPRequestHandler):
                 "appointments": connection.execute("SELECT COUNT(*) FROM appointments").fetchone()[0],
                 "slots_available": connection.execute("SELECT COUNT(*) FROM slots s WHERE NOT EXISTS(SELECT 1 FROM appointments a WHERE a.slot_id=s.id AND a.status IN ('pending','confirmed'))").fetchone()[0],
                 "slots_booked": connection.execute("SELECT COUNT(*) FROM appointments WHERE status IN ('pending','confirmed')").fetchone()[0],
+                "analytics_30d": analytics_30d,
             }
         self.send_json(200, stats)
+
+    def track_analytics_event(self) -> None:
+        try:
+            data = self.read_json()
+            event_type = str(data.get("event_type", "")).strip()
+            clinic_name = str(data.get("clinic_name", "")).strip()
+        except ValueError as error:
+            raise ApiError(400, str(error)) from error
+        if event_type not in {"clinic_view", "booking_start"}:
+            raise ApiError(400, "Недопустимое событие аналитики")
+        if len(clinic_name) > 160:
+            raise ApiError(400, "Некорректное название клиники")
+        with connect_db() as connection:
+            connection.execute(
+                "INSERT INTO analytics_events (event_type,clinic_name) VALUES (?,?)",
+                (event_type, clinic_name),
+            )
+        self.send_json(202, {"tracked": True})
 
     def get_admin_users(self) -> None:
         with connect_db() as connection:
@@ -1101,6 +1140,10 @@ class MedQueueHandler(BaseHTTPRequestHandler):
                 self.get_slots(parse_qs(parsed.query))
             elif path == "/api/clinics":
                 self.get_clinics()
+            elif path == "/robots.txt":
+                self.serve_static("robots.txt")
+            elif path == "/sitemap.xml":
+                self.serve_static("sitemap.xml")
             elif path == "/api/reviews":
                 clinic_name = parse_qs(parsed.query).get("clinic_name", [""])[0].strip()
                 if not clinic_name:
@@ -1170,6 +1213,8 @@ class MedQueueHandler(BaseHTTPRequestHandler):
                 self.reset_password()
             elif path == "/api/logout":
                 self.logout()
+            elif path == "/api/analytics/events":
+                self.track_analytics_event()
             elif path == "/api/slots":
                 self.create_slot()
             elif path == "/api/appointments":
@@ -1441,6 +1486,10 @@ class MedQueueHandler(BaseHTTPRequestHandler):
                     (slot_id, account["name"], account["phone"], account["id"]),
                 )
                 appointment_id = cursor.lastrowid
+                connection.execute(
+                    "INSERT INTO analytics_events (event_type,clinic_name) VALUES ('booking_complete',?)",
+                    (slot["clinic_name"],),
+                )
                 clinic_email = None
                 clinic_address = ""
                 if slot["owner_user_id"] is not None:
