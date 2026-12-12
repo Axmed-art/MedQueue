@@ -202,6 +202,26 @@ def initialize_database() -> None:
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
 
+            CREATE TABLE IF NOT EXISTS platform_settings (
+                id INTEGER PRIMARY KEY CHECK (id=1),
+                commission_bps INTEGER NOT NULL DEFAULT 100 CHECK (commission_bps BETWEEN 0 AND 10000),
+                payment_details TEXT NOT NULL DEFAULT ''
+            );
+            INSERT OR IGNORE INTO platform_settings (id,commission_bps,payment_details) VALUES (1,100,'');
+
+            CREATE TABLE IF NOT EXISTS clinic_commissions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                appointment_id INTEGER NOT NULL UNIQUE REFERENCES appointments(id) ON DELETE CASCADE,
+                clinic_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                service_price INTEGER NOT NULL CHECK (service_price >= 0),
+                commission_bps INTEGER NOT NULL CHECK (commission_bps BETWEEN 0 AND 10000),
+                amount_tenge INTEGER NOT NULL CHECK (amount_tenge >= 0),
+                status TEXT NOT NULL DEFAULT 'unpaid' CHECK (status IN ('unpaid','paid','void')),
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                paid_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS clinic_commissions_due ON clinic_commissions(clinic_id,status);
+
             CREATE TABLE IF NOT EXISTS doctors (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 clinic_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
@@ -344,6 +364,22 @@ def slot_record(row: sqlite3.Row, booked: bool = False) -> dict:
         "doctor_specialty": row["doctor_specialty"] if "doctor_specialty" in row.keys() else "",
         "booked": booked,
     }
+
+
+def expire_old_records() -> None:
+    """Mark past appointments completed and remove expired slots without appointment history."""
+    with connect_db() as connection:
+        connection.execute(
+            """UPDATE appointments SET status='completed'
+               WHERE status IN ('pending','confirmed') AND slot_id IN (
+                   SELECT id FROM slots WHERE datetime(appointment_date || ' ' || appointment_time) <= datetime('now','+5 hours')
+               )"""
+        )
+        connection.execute(
+            """DELETE FROM slots
+               WHERE datetime(appointment_date || ' ' || appointment_time) <= datetime('now','+5 hours')
+                 AND NOT EXISTS (SELECT 1 FROM appointments a WHERE a.slot_id=slots.id)"""
+        )
 
 
 class MedQueueHandler(BaseHTTPRequestHandler):
@@ -584,7 +620,8 @@ class MedQueueHandler(BaseHTTPRequestHandler):
                           s.service,s.appointment_date,s.appointment_time,s.price,
                           s.doctor_name,s.doctor_specialty
                    FROM appointments a JOIN slots s ON s.id=a.slot_id
-                   WHERE a.patient_id=? ORDER BY s.appointment_date,s.appointment_time""",
+                   WHERE a.patient_id=? AND datetime(s.appointment_date || ' ' || s.appointment_time) > datetime('now','+5 hours')
+                   ORDER BY s.appointment_date,s.appointment_time""",
                 (account_id,),
             ).fetchall()
         self.send_json(200, [self.appointment_record(row) for row in rows])
@@ -653,6 +690,7 @@ class MedQueueHandler(BaseHTTPRequestHandler):
             if appointment_at <= datetime.now() + timedelta(hours=2):
                 raise ApiError(409, "Отменить запись можно не позднее чем за 2 часа до приёма")
             connection.execute("UPDATE appointments SET status='cancelled' WHERE id=?", (appointment_id,))
+            connection.execute("UPDATE clinic_commissions SET status='void' WHERE appointment_id=? AND status='unpaid'", (appointment_id,))
         if row["clinic_email"]:
             details = appointment_email_details(
                 row["id"], row["clinic_name"], row["service"], row["appointment_date"],
@@ -852,6 +890,7 @@ class MedQueueHandler(BaseHTTPRequestHandler):
             if row["status"] not in {"pending", "confirmed"} or appointment_at <= datetime.now():
                 raise ApiError(409, "Эту запись уже нельзя отменить")
             connection.execute("UPDATE appointments SET status='cancelled' WHERE id=?", (appointment_id,))
+            connection.execute("UPDATE clinic_commissions SET status='void' WHERE appointment_id=? AND status='unpaid'", (appointment_id,))
         if row["patient_email"]:
             details = appointment_email_details(
                 row["id"], row["clinic_name"], row["service"], row["appointment_date"],
@@ -887,6 +926,84 @@ class MedQueueHandler(BaseHTTPRequestHandler):
                 (account_id,),
             ).fetchall()
         self.send_json(200, [self.appointment_record(row) for row in rows])
+
+    def get_clinic_commission(self, clinic_id: int) -> None:
+        with connect_db() as connection:
+            settings = connection.execute("SELECT commission_bps,payment_details FROM platform_settings WHERE id=1").fetchone()
+            rows = connection.execute(
+                """SELECT cc.id,cc.appointment_id,cc.service_price,cc.commission_bps,cc.amount_tenge,cc.created_at,
+                          s.clinic_name,s.service,s.appointment_date,s.appointment_time
+                   FROM clinic_commissions cc JOIN appointments a ON a.id=cc.appointment_id
+                   JOIN slots s ON s.id=a.slot_id
+                   WHERE cc.clinic_id=? AND cc.status='unpaid'
+                   ORDER BY cc.created_at DESC,cc.id DESC""", (clinic_id,)
+            ).fetchall()
+        bps = settings["commission_bps"] if settings else 100
+        self.send_json(200, {
+            "commission_percent": bps / 100,
+            "payment_details": settings["payment_details"] if settings else "",
+            "total_due": sum(row["amount_tenge"] for row in rows),
+            "unpaid_count": len(rows),
+            "items": [{"appointment_id": row["appointment_id"], "service_price": row["service_price"],
+                       "commission_percent": row["commission_bps"] / 100, "amount_tenge": row["amount_tenge"],
+                       "date": row["appointment_date"], "time": row["appointment_time"],
+                       "service": row["service"]} for row in rows],
+        })
+
+    def get_admin_commission(self) -> None:
+        self.require_account("admin")
+        with connect_db() as connection:
+            settings = connection.execute("SELECT commission_bps,payment_details FROM platform_settings WHERE id=1").fetchone()
+            rows = connection.execute(
+                """SELECT a.id AS clinic_id,a.clinic_name,COUNT(cc.id) AS unpaid_count,
+                          COALESCE(SUM(cc.amount_tenge),0) AS total_due
+                   FROM accounts a LEFT JOIN clinic_commissions cc ON cc.clinic_id=a.id AND cc.status='unpaid'
+                   WHERE a.role='clinic' GROUP BY a.id ORDER BY total_due DESC,a.clinic_name COLLATE NOCASE"""
+            ).fetchall()
+        self.send_json(200, {
+            "commission_percent": settings["commission_bps"] / 100 if settings else 1,
+            "payment_details": settings["payment_details"] if settings else "",
+            "clinics": [dict(row) for row in rows],
+        })
+
+    def update_admin_commission_settings(self) -> None:
+        self.require_account("admin")
+        try:
+            data = self.read_json()
+            commission_percent = float(data.get("commission_percent", 1))
+            payment_details = str(data.get("payment_details", "")).strip()
+            commission_bps = round(commission_percent * 100)
+        except (ValueError, TypeError) as error:
+            raise ApiError(400, "Укажите корректную ставку комиссии") from error
+        if not 0 <= commission_percent <= 100 or commission_bps / 100 != commission_percent:
+            raise ApiError(400, "Ставка должна быть от 0 до 100% с точностью до 0,01%")
+        if len(payment_details) > 120 or re.search(r"(?i)(cvv|cvc|код безопасности|срок действия)", payment_details):
+            raise ApiError(400, "Укажите номер карты или банковские реквизиты без CVV и срока действия")
+        with connect_db() as connection:
+            connection.execute(
+                "UPDATE platform_settings SET commission_bps=?,payment_details=? WHERE id=1",
+                (commission_bps,payment_details),
+            )
+        self.send_json(200, {"commission_percent": commission_percent, "payment_details": payment_details})
+
+    def settle_clinic_commission(self, clinic_id: int) -> None:
+        self.require_account("admin")
+        with connect_db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            clinic = connection.execute("SELECT clinic_name FROM accounts WHERE id=? AND role='clinic'", (clinic_id,)).fetchone()
+            if clinic is None:
+                raise ApiError(404, "Клиника не найдена")
+            total = connection.execute(
+                "SELECT COALESCE(SUM(amount_tenge),0) FROM clinic_commissions WHERE clinic_id=? AND status='unpaid'",
+                (clinic_id,),
+            ).fetchone()[0]
+            if total <= 0:
+                raise ApiError(409, "У клиники нет задолженности к оплате")
+            connection.execute(
+                "UPDATE clinic_commissions SET status='paid',paid_at=CURRENT_TIMESTAMP WHERE clinic_id=? AND status='unpaid'",
+                (clinic_id,),
+            )
+        self.send_json(200, {"settled": True, "clinic_id": clinic_id, "clinic_name": clinic["clinic_name"], "amount_tenge": total})
 
     def get_admin_overview(self) -> None:
         with connect_db() as connection:
@@ -991,6 +1108,7 @@ class MedQueueHandler(BaseHTTPRequestHandler):
             connection.execute(
                 "UPDATE appointments SET status='cancelled' WHERE id=?", (appointment_id,)
             )
+            connection.execute("UPDATE clinic_commissions SET status='void' WHERE appointment_id=? AND status='unpaid'", (appointment_id,))
 
         details = appointment_email_details(
             row["id"], row["clinic_name"], row["service"], row["appointment_date"],
@@ -1133,6 +1251,8 @@ class MedQueueHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlsplit(self.path)
         path = parsed.path.rstrip("/") or "/"
+        if path.startswith("/api/"):
+            expire_old_records()
         try:
             if path == "/api/auth/verify-email":
                 self.verify_email(parse_qs(parsed.query).get("token", [""])[0])
@@ -1181,6 +1301,11 @@ class MedQueueHandler(BaseHTTPRequestHandler):
             elif path == "/api/clinic/appointments":
                 account = self.require_account("clinic", approved_clinic=True)
                 self.get_clinic_appointments(account["id"])
+            elif path == "/api/clinic/commission":
+                account = self.require_account("clinic", approved_clinic=True)
+                self.get_clinic_commission(account["id"])
+            elif path == "/api/admin/commission":
+                self.get_admin_commission()
             elif path == "/api/admin/overview":
                 self.require_account("admin")
                 self.get_admin_overview()
@@ -1199,6 +1324,7 @@ class MedQueueHandler(BaseHTTPRequestHandler):
 
     # POST используется для добавления слотов и создания записи пациента.
     def do_POST(self) -> None:
+        expire_old_records()
         path = urlsplit(self.path).path.rstrip("/")
         try:
             if path == "/api/register":
@@ -1228,6 +1354,8 @@ class MedQueueHandler(BaseHTTPRequestHandler):
                 self.save_patient_favorite(account["id"])
             elif path == "/api/admin/clinic-decision":
                 self.decide_clinic()
+            elif re.fullmatch(r"/api/admin/commission/clinics/\d+/settle", path):
+                self.settle_clinic_commission(int(path.split("/")[5]))
             elif path == "/api/clinic/doctors":
                 self.save_clinic_doctor()
             elif path == "/api/clinic/photos":
@@ -1238,10 +1366,13 @@ class MedQueueHandler(BaseHTTPRequestHandler):
             self.send_error_json(error)
 
     def do_PUT(self) -> None:
+        expire_old_records()
         path = urlsplit(self.path).path.rstrip("/")
         try:
             if path == "/api/clinic/profile":
                 self.update_clinic_profile()
+            elif path == "/api/admin/commission/settings":
+                self.update_admin_commission_settings()
             else:
                 self.send_json(404, {"error": "Маршрут не найден"})
         except ApiError as error:
@@ -1249,6 +1380,7 @@ class MedQueueHandler(BaseHTTPRequestHandler):
 
     # DELETE разрешён только для свободных временных слотов.
     def do_DELETE(self) -> None:
+        expire_old_records()
         path = urlsplit(self.path).path.rstrip("/")
         match = re.fullmatch(r"/api/slots/(\d+)", path)
         patient_appointment = re.fullmatch(r"/api/patient/appointments/(\d+)", path)
@@ -1294,11 +1426,11 @@ class MedQueueHandler(BaseHTTPRequestHandler):
             SELECT s.*, EXISTS(
                 SELECT 1 FROM appointments a WHERE a.slot_id = s.id AND a.status IN ('pending','confirmed')
             ) AS booked
-            FROM slots s
+            FROM slots s WHERE datetime(s.appointment_date || ' ' || s.appointment_time) > datetime('now','+5 hours')
         """
         params: list = []
         if not include_booked:
-            sql += """ WHERE NOT EXISTS (SELECT 1 FROM appointments a WHERE a.slot_id = s.id AND a.status IN ('pending','confirmed'))
+            sql += """ AND NOT EXISTS (SELECT 1 FROM appointments a WHERE a.slot_id = s.id AND a.status IN ('pending','confirmed'))
                        AND s.owner_user_id IS NOT NULL
                        AND EXISTS (
                            SELECT 1 FROM accounts c WHERE c.id=s.owner_user_id
@@ -1308,7 +1440,7 @@ class MedQueueHandler(BaseHTTPRequestHandler):
                 sql += " AND s.clinic_name=? COLLATE NOCASE"
                 params.append(clinic_name)
         elif account and account["role"] == "clinic":
-            sql += " WHERE s.owner_user_id = ?"
+            sql += " AND s.owner_user_id = ?"
             params.append(account["id"])
         sql += " ORDER BY s.appointment_date, s.appointment_time"
         with connect_db() as connection:
@@ -1340,7 +1472,7 @@ class MedQueueHandler(BaseHTTPRequestHandler):
                 """SELECT s.*, EXISTS(
                        SELECT 1 FROM appointments a WHERE a.slot_id = s.id AND a.status IN ('pending','confirmed')
                    ) AS booked
-                   FROM slots s WHERE s.id = ?""",
+                   FROM slots s WHERE s.id = ? AND datetime(s.appointment_date || ' ' || s.appointment_time) > datetime('now','+5 hours')""",
                 (slot_id,),
             ).fetchone()
         if row is None:
@@ -1486,6 +1618,16 @@ class MedQueueHandler(BaseHTTPRequestHandler):
                     (slot_id, account["name"], account["phone"], account["id"]),
                 )
                 appointment_id = cursor.lastrowid
+                if slot["owner_user_id"] is not None:
+                    settings = connection.execute("SELECT commission_bps FROM platform_settings WHERE id=1").fetchone()
+                    commission_bps = settings["commission_bps"] if settings else 100
+                    commission_tenge = (int(slot["price"]) * commission_bps + 5000) // 10000
+                    connection.execute(
+                        """INSERT INTO clinic_commissions
+                           (appointment_id,clinic_id,service_price,commission_bps,amount_tenge)
+                           VALUES (?,?,?,?,?)""",
+                        (appointment_id,slot["owner_user_id"],slot["price"],commission_bps,commission_tenge),
+                    )
                 connection.execute(
                     "INSERT INTO analytics_events (event_type,clinic_name) VALUES ('booking_complete',?)",
                     (slot["clinic_name"],),
